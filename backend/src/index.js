@@ -297,15 +297,30 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
     if ((type === "create_item" || type === "create_pulse") && String(boardId) === BOARDS.MEDICAL_EVAL) {
       patientStage = REFERRAL_RECEIVED;
 
-      // Generate and assign a persistent patient UID
-      const patientUid = crypto.randomUUID();
+      // Assign a persistent patient UID, only when the item has none (2026-12-02). Until then every
+      // create_pulse wrote a new random one over whatever was there: an item made already holding the
+      // patient's UID (a duplicate, or the item Friday makes again when a patient comes back to the
+      // board) lost it, and the link the patient was texted stopped finding them. An item we can't read
+      // is left alone: the stage webhooks below assign a UID to an item that still has none.
       const uidColumnId = PATIENT_UID_COLUMNS[BOARDS.MEDICAL_EVAL];
+      let existingUid = null;
       try {
-        await updateColumn(BOARDS.MEDICAL_EVAL, itemId, uidColumnId, patientUid);
-        console.log(`[webhook] New patient item ${itemId} → Referral Received | UID: ${patientUid}`);
-      } catch (uidErr) {
-        console.error(`[webhook] Failed to write patient UID to Monday: ${uidErr.message}`);
-        // Continue processing — UID write failure shouldn't block the webhook
+        const meItem = await getItem(itemId);
+        existingUid = meItem ? (meItem.column_values?.find((c) => c.id === uidColumnId)?.text || "").trim() : null;
+      } catch (readErr) {
+        console.error(`[webhook] Couldn't read item ${itemId} before assigning its UID: ${readErr.message}`);
+      }
+      if (existingUid) {
+        console.log(`[webhook] New patient item ${itemId} → Referral Received | keeps its UID`);
+      } else if (existingUid === "") {
+        const patientUid = crypto.randomUUID();
+        try {
+          await updateColumn(BOARDS.MEDICAL_EVAL, itemId, uidColumnId, patientUid);
+          console.log(`[webhook] New patient item ${itemId} → Referral Received | UID: ${patientUid}`);
+        } catch (uidErr) {
+          console.error(`[webhook] Failed to write patient UID to Monday: ${uidErr.message}`);
+          // Continue processing — UID write failure shouldn't block the webhook
+        }
       }
     } else if ((type === "create_item" || type === "create_pulse") && String(boardId) === BOARDS.SUBSCRIPTION) {
       patientStage = SUBSCRIBER_WELCOME;

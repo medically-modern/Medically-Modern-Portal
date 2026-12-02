@@ -107,3 +107,23 @@ test("a patient the code lists as already texted by hand is not texted on arriva
   await arrive(handTexted);
   assert.equal(P.texts.length, 0);
 });
+
+test("a new Medical Evaluation item that already holds a Patient UID keeps it (2026-12-02): no new one is written over it", async () => {
+  const kept = "11111111-2222-4333-8444-555555555555";
+  addMedEvalPatient(9000000090, { referralSource: "Patient" });
+  P.items.get("9000000090").column_values.find((c) => c.id === UID_COL).text = kept;
+  const res = await arrive(9000000090);
+  assert.equal(res.status, 200);
+  assert.equal(uidOf(9000000090), kept);
+  assert.deepEqual(P.columnWrites.filter((w) => w.columnId === UID_COL), [], "nothing written to the UID column");
+  assert.equal(P.texts.length, 1);
+  assert.ok(P.texts[0].message.includes(`?p=${kept}`), "the text carries the UID the item already had");
+});
+
+test("a new Medical Evaluation item with no Patient UID still gets one, written once", async () => {
+  addMedEvalPatient(9000000091, { referralSource: "Doctor" });
+  await arrive(9000000091);
+  const writes = P.columnWrites.filter((w) => w.columnId === UID_COL);
+  assert.equal(writes.length, 1);
+  assert.match(uidOf(9000000091), /^[0-9a-f-]{36}$/);
+});
