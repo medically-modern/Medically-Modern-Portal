@@ -45,7 +45,9 @@ const API_URL = process.env.MONDAY_API_URL || "https://api.monday.com/v2";
 // Monday write, and a Friday that is down costs a retry and one alert. A write on a board FRIDAY_BOARD_IDS doesn't
 // name is not sent. OFF unless FRIDAY_FORWARD=1 with FRIDAY_URL and FRIDAY_API_KEY. Its counters are on /health.
 const { createFridayForward } = require("./fridayForward");
-const fridayForward = createFridayForward({ env: process.env, log: (m) => console.log(m), service: "patient-intake-texts-backend" });
+// Its alerts go out in the one alert format (alerts.js, §5.134 step 2), runbook docs/alerts.md.
+const { fridayForwardAlert } = require("./alerts");
+const fridayForward = createFridayForward({ env: process.env, log: (m) => console.log(m), service: "patient-intake-texts-backend", alert: fridayForwardAlert() });
 
 // The Friday read shadow (fridayShadow.js, the same file every service that reads Monday carries): after a READ through
 // mondayQuery has Monday's clean answer, the read and that answer are handed to Friday's /v2/shadow, which runs it on
