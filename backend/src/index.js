@@ -5,6 +5,10 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const { getItem, findPatientByUid, mondayQuery, updateColumn, fridayForward, fridayShadow } = require("./monday");
 const { BOARDS, PORTAL_BASE_URL, STAGE_COLUMNS, STAGE_MAP, REFERRAL_RECEIVED, SUBSCRIBER_WELCOME, MESSAGES, COMPLETED_GROUPS, PATIENT_UID_COLUMNS, REFERRAL_SOURCE_COLUMN, SCRIPT_MAX_PHASE, PHONE_COLUMN_SUBSCRIPTION, INTAKE_SMS_STAGE, INTAKE_SMS_REFERRAL_SOURCES, isTextableReferralSource, buildIntakeSms, manualIntakeSendDate } = require("./config");
+// What the tracker shows a patient whose Subscription record exists: onboarding
+// is done, so "You're All Set!" (3C), the last step on the page. SUBSCRIBER_WELCOME
+// (4A) is not a step on the page, which draws an unknown code as its first step.
+const SUBSCRIBER_STAGE = STAGE_MAP[`${BOARDS.WELCOME_CALL}:4`];
 const { KINDS: SCRIPT_KINDS, readScriptFields, scriptKindsFor, scriptsAreOffered, scriptFilename, scriptsPayload, buildScriptPdf } = require("./script");
 const { cachePatientState, cachePatientScripts, getPatientState, findPatientByUidCache, getUidIndex, indexPhone, indexUid, logNotification, getNotificationHistory, claimIntakeSms, confirmIntakeSms, claimWelcomeText, confirmWelcomeText, releaseWelcomeText, redisHealthCheck } = require("./redis");
 const { sendSMS, isTestPatient } = require("./sms");
@@ -345,11 +349,26 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
       // }
       console.log(`[webhook] Subscriber welcome SMS suppressed (single-text model) → ${subName}`);
 
-      // Cache and index
+      // Cache and index. The stage is cached too, before the link is pointed
+      // at this item: indexing the uid alone (as until 2026-12-02) left the
+      // link on an item with no cached stage, and the page showed the patient
+      // the start of the tracker from then on.
+      await cachePatientState(itemId, {
+        phone: subPhone,
+        name: subName,
+        currentStage: SUBSCRIBER_STAGE.id,
+        stageCode: SUBSCRIBER_STAGE.code,
+        stageLabel: SUBSCRIBER_STAGE.label,
+        boardId: String(boardId),
+        phase: SUBSCRIBER_STAGE.phase,
+        visible: SUBSCRIBER_STAGE.visible,
+        message: MESSAGES[SUBSCRIBER_STAGE.id] || "",
+        patientUid: subUid
+      });
       if (subPhone) await indexPhone(subPhone, itemId);
       if (subUid) await indexUid(subUid, itemId);
 
-      return res.json({ status: "received", stage: "4A" });
+      return res.json({ status: "received", stage: SUBSCRIBER_STAGE.code });
 
     } else if (type === "update_column_value" && isWelcomeTextColumn(boardId, event.columnId)) {
       // The Welcome Call board's patient texts (Autotext Type, Welcome Call
@@ -621,6 +640,13 @@ app.get("/api/status/uid/:uid", statusLimiter, async (req, res) => {
 
     if (!currentStage && String(patient.boardId) === BOARDS.MEDICAL_EVAL) {
       currentStage = REFERRAL_RECEIVED;
+    }
+    // A Subscription record means onboarding is finished. That board has no
+    // Stage Advancer, so without this the answer was no stage at all, which the
+    // page draws as its first step, "Referral Received" (2026-12-02: a patient
+    // whose order had shipped saw the very beginning).
+    if (!currentStage && String(patient.boardId) === BOARDS.SUBSCRIPTION) {
+      currentStage = SUBSCRIBER_STAGE;
     }
 
     const intakeCol = patient.column_values.find(c => c.id === "date_mm1wf43j");
