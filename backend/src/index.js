@@ -13,6 +13,48 @@ const { KINDS: SCRIPT_KINDS, readScriptFields, scriptKindsFor, scriptsAreOffered
 const { cachePatientState, cachePatientScripts, getPatientState, findPatientByUidCache, getUidIndex, indexPhone, indexUid, logNotification, getNotificationHistory, claimIntakeSms, confirmIntakeSms, claimWelcomeText, confirmWelcomeText, releaseWelcomeText, redisHealthCheck } = require("./redis");
 const { sendSMS, isTestPatient } = require("./sms");
 const { welcomeTextsMode, isWelcomeTextColumn, handleWelcomeTextEvent, ensureWelcomeTextWebhooks } = require("./welcomeTexts");
+const { alertNow, onceEvery, retriedFailures, safeError, missingSettings, installCrashAlerts } = require("./alertWatch");
+
+// ─── Alerts for failures that used to reach only the log (alertWatch.js, §5.134 step 4) ───
+// Item ids only: never a patient's name, phone, UID or the text itself.
+const alertOncePerDay = onceEvery(24 * 60 * 60 * 1000);
+const alertOncePerHour = onceEvery();
+const welcomeFailures = retriedFailures();
+const HAND_OFF = new Set(["production_sms_disabled"]); // texts switched off on purpose: not a failure
+
+/* The intake text (the one text a patient ever gets) did not go out. The claim lapses in 15 minutes and the next
+   Medical Eval stage change tries again, so a warn per item a day; RingCentral not configured is an error. */
+function intakeTextFailed(itemId, reason) {
+  if (HAND_OFF.has(reason)) return;
+  if (!alertOncePerDay(`intake:${itemId}`)) return;
+  const config = reason === "ringcentral_not_configured";
+  alertNow({
+    kind: "intake-text-not-sent", level: config ? "error" : "warn", what: "intake text not sent",
+    impact: config
+      ? "No intake text can go out: RingCentral is not configured."
+      : "The patient did not get their referral-received text. It is tried again only on the item's next Medical Eval stage change.",
+    check: "Railway logs for patient-intake-texts-backend ([webhook] Referral / [sms] FAILED); RingCentral sign-in (RC_*) if a 401/403",
+    detail: `Reason: ${safeError(reason)}`, ids: { item: itemId }, tags: ["warning"],
+  });
+}
+function intakeTextSuppressed(itemId, why) {
+  if (!alertOncePerDay(`suppressed:${itemId}`)) return;
+  alertNow({
+    kind: "intake-text-suppressed", level: "warn", what: "intake text suppressed",
+    impact: "The patient will not get their referral-received text until the item has what is missing (retried on the next stage change).",
+    check: "The item on the Medical Eval board: its phone and Patient UID columns",
+    detail: why, ids: { item: itemId },
+  });
+}
+function mondayWriteFailed(itemId, what, err) {
+  if (!alertOncePerDay(`write:${itemId}:${what}`)) return;
+  alertNow({
+    kind: "uid-write-failed", level: "warn", what: `${what} not written to Monday`,
+    impact: "The item has no Patient UID, so the tracker link cannot be made or find the patient. A later stage change tries again.",
+    check: "Railway logs for patient-intake-texts-backend ([webhook] Failed to write); Monday's status and MONDAY_TOKEN",
+    detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+  });
+}
 
 const fs = require("fs");
 const path = require("path");
@@ -198,10 +240,12 @@ async function sendIntakeSms(itemId, { phone, patientUid, patientName, referralS
   const message = buildIntakeSms(patientUid, { patientName, referralSource });
   if (!message) {
     console.error(`[webhook] ${INTAKE_SMS_STAGE} SUPPRESSED for item ${itemId}: no patient UID, link would be dead`);
+    intakeTextSuppressed(itemId, "No Patient UID on the item: the link would be dead.");
     return;
   }
   if (!phone) {
     console.error(`[webhook] ${INTAKE_SMS_STAGE} SUPPRESSED for item ${itemId}: no phone number on record`);
+    intakeTextSuppressed(itemId, "No phone number on the item.");
     return;
   }
 
@@ -235,11 +279,13 @@ async function sendIntakeSms(itemId, { phone, patientUid, patientName, referralS
     result = await sendSMS(phone, message, { patientName });
   } catch (err) {
     console.error(`[webhook] ${INTAKE_SMS_STAGE} THREW for item ${itemId}: ${err.message} (claim lapses in 15m, will retry)`);
+    intakeTextFailed(itemId, err && err.message);
     return;
   }
 
   if (!result.sent) {
     console.error(`[webhook] ${INTAKE_SMS_STAGE} NOT SENT for item ${itemId}: ${result.reason} (claim lapses in 15m, will retry)`);
+    intakeTextFailed(itemId, result.reason);
     return;
   }
 
@@ -252,6 +298,14 @@ async function sendIntakeSms(itemId, { phone, patientUid, patientName, referralS
     console.log(`[webhook] SMS: SENT → ${INTAKE_SMS_STAGE} (item ${itemId})`);
   } catch (err) {
     console.error(`[webhook] ${INTAKE_SMS_STAGE} sent for item ${itemId} but bookkeeping failed: ${err.message}`);
+    if (alertOncePerDay(`bookkeeping:${itemId}`)) {
+      alertNow({
+        kind: "intake-text-unrecorded", level: "warn", what: "intake text sent but not recorded",
+        impact: "The text went out but Redis does not know: a later stage change may text this patient a second time.",
+        check: "GET /health (redis) and Railway logs for patient-intake-texts-backend",
+        detail: `Error: ${safeError(err)}`, ids: { item: itemId },
+      });
+    }
   }
 }
 
@@ -319,6 +373,7 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
           console.log(`[webhook] New patient item ${itemId} → Referral Received | UID: ${patientUid}`);
         } catch (uidErr) {
           console.error(`[webhook] Failed to write patient UID to Monday: ${uidErr.message}`);
+          mondayWriteFailed(itemId, "Patient UID", uidErr);
           // Continue processing — UID write failure shouldn't block the webhook
         }
       }
@@ -342,6 +397,7 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
           console.log(`[webhook] New subscriber item ${itemId} → Welcome | UID: ${subUid}`);
         } catch (uidErr) {
           console.error(`[webhook] Failed to write subscriber UID to Monday: ${uidErr.message}`);
+          mondayWriteFailed(itemId, "Subscriber UID", uidErr);
           subUid = "";
         }
       }
@@ -396,6 +452,7 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
         getItem, sendSMS, isTestPatient,
         claim: claimWelcomeText, confirm: confirmWelcomeText, release: releaseWelcomeText
       });
+      welcomeTextOutcome(itemId, outcome);
       return res.status(outcome.httpStatus).json({ status: outcome.status, reason: outcome.reason });
 
     } else if (type === "update_column_value") {
@@ -452,6 +509,7 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
             console.log(`[webhook] Auto-assigned UID ${patientUid} to item ${itemId} (no create_item event received)`);
           } catch (uidErr) {
             console.error(`[webhook] Failed to auto-assign UID: ${uidErr.message}`);
+            mondayWriteFailed(itemId, "Patient UID", uidErr);
             patientUid = ""; // Don't use a UID we couldn't persist
           }
         }
@@ -556,9 +614,47 @@ app.post("/webhooks/monday/:secret", async (req, res) => {
     res.json({ status: "received", stage: patientStage?.code || "unmapped" });
   } catch (err) {
     console.error("[webhook] Error:", err);
+    // Monday retries a 500 for 30 minutes, then drops it: warn first, error if the same item keeps failing.
+    const level = welcomeFailures.failed(`webhook:${req.body?.event?.pulseId}`);
+    if (level && (level === "error" || alertOncePerHour("webhook-failed"))) {
+      alertNow({
+        kind: "webhook-failed", level, what: level === "error" ? "a Monday webhook keeps failing" : "a Monday webhook failed (Monday will retry)",
+        impact: "That item's stage, UID or intake text was not handled; Monday retries for 30 minutes, then drops it.",
+        check: "Railway logs for patient-intake-texts-backend ([webhook] Error, the stack); GET /health (redis)",
+        detail: `Error: ${safeError(err)}`, ids: { item: req.body?.event?.pulseId },
+      });
+    }
     res.status(500).json({ error: "Internal server error" });
   }
 });
+
+/* A Welcome Call text that did not go out. An "error" answers 500 and Monday redelivers (30 minutes): warn first,
+   error if it keeps failing. A final failure (RingCentral not configured, the carrier gave up) and a missing phone
+   are not retried. Texts switched off (mode, test mode, production SMS off) are not failures. */
+function welcomeTextOutcome(itemId, outcome) {
+  if (!outcome) return;
+  const key = `welcome:${itemId}`;
+  let level = null;
+  let impact = "";
+  if (outcome.status === "sent") { welcomeFailures.succeeded(key); return; }
+  if (outcome.status === "error") {
+    level = welcomeFailures.failed(key);
+    impact = "The patient's Welcome Call text has not gone out; Monday redelivers for 30 minutes, then drops it.";
+  } else if (outcome.status === "not_sent" && !HAND_OFF.has(outcome.reason)) {
+    level = outcome.reason === "ringcentral_not_configured" ? "error" : "warn";
+    impact = "The patient's Welcome Call text did not go out and nothing retries it.";
+    if (!alertOncePerDay(key + ":final")) level = null;
+  } else if (outcome.status === "suppressed") {
+    level = alertOncePerDay(key + ":suppressed") ? "warn" : null;
+    impact = "No Welcome Call text: the item has no primary phone.";
+  }
+  if (!level) return;
+  alertNow({
+    kind: "welcome-text-not-sent", level, what: "Welcome Call text not sent",
+    impact, check: "Railway logs for patient-intake-texts-backend ([welcome-text] item ...); RingCentral (RC_*) or the item's phone",
+    detail: `Outcome: ${outcome.status} (${safeError(outcome.reason || "")})`, ids: { item: itemId },
+  });
+}
 
 // ─── Which scripts to advertise on the tracker ───
 // Reads the cache when it can. An entry written before scripts existed has no
@@ -1058,6 +1154,8 @@ app.get("/portal", async (req, res) => {
 // Listens only when run as the server (`npm start` / `node src/index.js`), so
 // the tests in test/ can load the app and drive its routes without a port.
 if (require.main === module) {
+  // A crash pushes one alert with its error, then exits 1 as before (alertWatch.js).
+  installCrashAlerts();
   app.listen(PORT, async () => {
     console.log(`Portal backend running on port ${PORT}`);
     console.log(`Monday: ${process.env.MONDAY_TOKEN ? "configured" : "MISSING"}`);
@@ -1065,6 +1163,17 @@ if (require.main === module) {
     // While the Welcome Call texts are in test or on, make sure Monday is sending
     // their two columns here (src/welcomeTexts.js). Not awaited: it logs its own
     // outcome and never throws.
+    // Without these no webhook is accepted or no text goes out: say so (names only).
+    const missing = missingSettings();
+    if (missing.length) {
+      console.error(`[startup] Missing required settings: ${missing.join(", ")}`);
+      alertNow({
+        kind: "started-without-settings", level: "error", what: "started without required settings",
+        impact: "Monday webhooks are refused or intake / Welcome Call texts fail until the variables are set.",
+        check: "The Railway variables of patient-intake-texts-backend (names in the alert; Josh changes them)",
+        detail: `Missing: ${missing.join(", ")}`,
+      });
+    }
     if (welcomeTextsMode(process.env) !== "off") {
       ensureWelcomeTextWebhooks({ mondayQuery, secret: process.env.MONDAY_WEBHOOK_SECRET });
     }

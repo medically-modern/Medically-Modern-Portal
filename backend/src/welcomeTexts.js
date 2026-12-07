@@ -23,6 +23,7 @@
 // live board before the automations are switched off.
 
 const { BOARDS } = require("./config");
+const { alertNow, safeError } = require("./alertWatch");
 
 const AUTOTEXT_TYPE_COLUMN = "color_mm1xzh1x";
 const WELCOME_CALL_TEXT_COLUMN = "color_mm1xtqvv";
@@ -280,6 +281,13 @@ async function ensureWelcomeTextWebhooks({ mondayQuery, secret, log = console.lo
     }
   } catch (err) {
     log(`[welcome-text] webhook check failed: ${scrub(err.message)}`);
+    // If a webhook is missing no Welcome Call text arrives: alert too (alertWatch.js, §5.134 step 4), secret scrubbed.
+    alertNow({
+      kind: "startup-task-failed", level: "warn", what: "Welcome Call text webhooks not checked at startup",
+      impact: "If a webhook is missing, no Welcome Call text goes out. Checked again at the next restart.",
+      check: "Railway logs for [welcome-text] webhook check failed; the Welcome Call board's webhooks",
+      detail: safeError(scrub(err.message)),
+    });
   }
   return results;
 }

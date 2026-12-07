@@ -6,9 +6,10 @@ command-center-test). Each entry has the same parts, so a person on alert duty c
 
 Service: **patient-intake-texts-backend** (Railway service `patient-intake-texts-backend`, code `backend/`; the patient portal pages are `frontend/` and `docs/`). Health: `GET /health` (Redis, `friday`, `friday_shadow`, `welcomeTexts` mode).
 
-Today this service's only alerts come from the Friday forward (`backend/src/fridayForward.js`, shared byte for
-byte with the other services, not edited here), which hands Friday every change Monday accepted from this
-service. Alerts are built by `backend/src/alerts.js` through `backend/src/alertFormat.js` (a port of the reference
+Until 2026-12-07 this service's only alerts came from the Friday forward (`backend/src/fridayForward.js`, shared
+byte for byte with the other services, not edited here), which hands Friday every change Monday accepted from this
+service. From 2026-12-07 the texts, UID writes, webhooks and crashes that were only logged alert too
+(`backend/src/alertWatch.js`; kinds below the Friday ones). Alerts are built by `backend/src/alerts.js` through `backend/src/alertFormat.js` (a port of the reference
 in command-center-test). No alert names a patient.
 
 **Never, without Josh:** rerun a paid job that failed, write to Monday or production data, text a patient, or
@@ -47,3 +48,80 @@ change a Railway variable.
 - **Do:** `GET /health` → `friday`.
 - **Escalate when:** it repeats.
 - **Claude Code:** "Read the last friday-forward-problem alert from patient-intake-texts-backend, find the raise() call in fridayForward.js that sent it, and add a kind for it in alerts.js with a docs/alerts.md entry."
+
+---
+
+The kinds below were added on 2026-12-07 (§5.134 step 4, "fill the silences"). Deduped in
+`backend/src/alertWatch.js` and `backend/src/index.js`: once per item a day, or once an hour.
+
+## intake-text-not-sent
+- **What it means:** the intake text (Referral Received: the one text a patient ever gets) failed: RingCentral threw or refused it. The claim lapses in 15 minutes and the next Medical Eval stage change on the item tries again. Warn once per item a day; error when RingCentral is not configured. Texts switched off on purpose (`PRODUCTION_SMS_ENABLED`) never alert.
+- **Impact:** the patient has no tracker link text until the item's stage changes again (and that send succeeds).
+- **Is it us?** RingCentral 401/403 = its sign-in (`RC_*`); 5xx = RingCentral; the reason is in the alert.
+- **Do:** fix the cause. If the item is not going to change stage soon, a person sends the text by hand (and records it in `MANUAL_INTAKE_SENDS`, config.js) — ask Josh first.
+- **Escalate when:** several items a day, or the error level.
+- **Claude Code:** "Read the last intake-text-not-sent alerts for patient-intake-texts-backend (ntfy skill) and find RingCentral's answers in its Railway logs."
+
+## intake-text-suppressed
+- **What it means:** the intake text was not attempted: the item has no Patient UID (the link would be dead) or no phone. Once per item a day.
+- **Impact:** that patient gets no text until the item has what is missing and its stage changes again.
+- **Is it us?** No UID = a failed UID write (see `uid-write-failed`) or a missed create webhook; no phone = a data gap on the row.
+- **Do:** fix the row (a person); the next stage change sends.
+- **Escalate when:** many in a day (a column read may be broken).
+- **Claude Code:** "Read today's intake-text-suppressed alerts for patient-intake-texts-backend and check (read-only) those items' phone and Patient UID columns."
+
+## intake-text-unrecorded
+- **What it means:** the intake text went out, but recording it (the Redis claim and notification history) failed. Once per item a day.
+- **Impact:** a later stage change may text the patient a second time ("we just received your referral").
+- **Is it us?** Yes: Redis.
+- **Do:** check `GET /health` (redis); watch the item.
+- **Escalate when:** several (Redis is down).
+- **Claude Code:** "Read the last intake-text-unrecorded alert for patient-intake-texts-backend and check its /health and Redis on Railway."
+
+## uid-write-failed
+- **What it means:** writing a new Patient UID (Medical Eval) or Subscriber UID (Subscription) to the item failed. Once per item a day.
+- **Impact:** the item has no UID, so the tracker link cannot be made or find the patient; the intake text is suppressed. A later stage change tries again.
+- **Is it us?** Monday or `MONDAY_TOKEN`; the error is in the alert.
+- **Do:** fix the cause; the next stage change assigns one.
+- **Escalate when:** several items in a day.
+- **Claude Code:** "Read the last uid-write-failed alerts for patient-intake-texts-backend and find the Monday errors in its Railway logs."
+
+## welcome-text-not-sent
+- **What it means:** a Welcome Call text (Auto-Text Type / Welcome Call Text columns) did not go out. A send error answers 500 and Monday redelivers for 30 minutes: warn on the first, error if the same item keeps failing. A final failure (RingCentral not configured = error; the carrier gave up = warn) or no primary phone (warn) is not retried; once per item a day. Texts off, test mode and production SMS off never alert.
+- **Impact:** the patient did not get that Welcome Call text.
+- **Is it us?** RingCentral (`RC_*`, Corey's line must belong to the signed-in extension) or the item's phone; the outcome is in the alert.
+- **Do:** fix the cause; re-set the column on the item to send again (a person).
+- **Escalate when:** the error level.
+- **Claude Code:** "Read the last welcome-text-not-sent alerts for patient-intake-texts-backend and find the [welcome-text] lines for those items in its Railway logs."
+
+## webhook-failed
+- **What it means:** the Monday webhook handler threw and answered 500. Monday retries for 30 minutes, then drops it. Warn once an hour; error if the same item keeps failing.
+- **Impact:** that item's stage cache, UID or intake text was not handled.
+- **Is it us?** Usually Monday (reading the item) or Redis; the error is in the alert.
+- **Do:** read the stack in the Railway logs; if Monday gave up, move the item's stage again (a person).
+- **Escalate when:** the error level, or several items.
+- **Claude Code:** "Read the last webhook-failed alert for patient-intake-texts-backend, find the stack in its Railway logs and propose a fix."
+
+## startup-task-failed
+- **What it means:** at startup, checking or creating the two Welcome Call text webhooks failed (only while Welcome texts are in test or on).
+- **Impact:** if a webhook is missing, no Welcome Call text goes out. Checked again at the next restart.
+- **Is it us?** Monday or `MONDAY_TOKEN`; the error is in the alert (the secret is scrubbed).
+- **Do:** check the Welcome Call board's webhooks (Integrations) for the two columns.
+- **Escalate when:** a webhook is missing.
+- **Claude Code:** "Read the last startup-task-failed alert for patient-intake-texts-backend and check (read-only) which webhooks the Welcome Call board has."
+
+## process-crashed
+- **What it means:** an uncaught exception or unhandled promise rejection; the process exits 1 as Node always did and Railway restarts it.
+- **Impact:** a webhook being handled (Monday retries) or a text being sent was dropped.
+- **Is it us?** Yes: a bug, or a dependency throwing outside a try.
+- **Do:** read the stack in Railway's logs; check `GET /health` after the restart.
+- **Escalate when:** it repeats (a crash loop).
+- **Claude Code:** "Read the last process-crashed alert for patient-intake-texts-backend, find the stack in Railway's logs and propose a fix."
+
+## started-without-settings
+- **What it means:** at startup a required variable was unset (names in the alert): `MONDAY_TOKEN`, `MONDAY_WEBHOOK_SECRET`, `RC_SERVER_URL`, `RC_CLIENT_ID`, `RC_CLIENT_SECRET`, `RC_JWT`, `RC_FROM_NUMBER`.
+- **Impact:** Monday webhooks are refused (503) or texts fail until it is set.
+- **Is it us?** Yes: a Railway variable is missing.
+- **Do:** tell Josh; only he changes Railway variables.
+- **Escalate when:** always.
+- **Claude Code:** "Check (names only, never values) which required variables patient-intake-texts-backend is missing."
